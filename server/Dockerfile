@@ -20,9 +20,12 @@ FROM base AS build
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y build-essential node-gyp pkg-config python-is-python3
 
+# Update npm to v11 (compatible with Node 22.17.0; fixes npm 10.9.x Arborist edgesOut bug)
+RUN npm install -g npm@11
+
 # Install node modules
-COPY package.json ./
-RUN npm install
+COPY package*.json ./
+RUN npm ci --omit=dev
 
 # Copy application code
 COPY . .
