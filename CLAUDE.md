@@ -10,7 +10,7 @@ Live at [pixhood.art](https://pixhood.art). Backend at [api.pixhood.art](https:/
 
 **Backend**: Node.js HTTP server (`server/index.js`) with native WebSocket via `ws` package. Hosted on Fly.io. Includes health check endpoint (`GET /health`), graceful shutdown on SIGTERM (closes WS clients, HTTP server, Redis, 5s force-exit timeout), and request body size limit (10KB).
 
-**Storage**: Redis — pixels as individual String keys with 24h TTL, sub-pixels as Hashes per parent tile, geo sorted set for viewport queries. Sub-pixel queries use pipelined `getSubpixelsMulti` (single Redis round-trip per viewport). Rate limit checks use `checkWriteRateLimitsBatch` (pipelined INCR+PEXPIRE+ZREMRANGEBYSCORE+ZCOUNT×2).
+**Storage**: Redis — pixels as individual String keys with 24h TTL, sub-pixels as Hashes per parent tile, geo sorted set for viewport queries. Sub-pixel queries use pipelined `getSubpixelsMulti`, fetched **only for pixels whose stored `hasChildren` flag is true** (childless pixels skip the `hGetAll`+`ttl` fan-out). A companion `pixels:geoexp` sorted set tracks each geo member's expiry so `sweepExpiredGeo` can drop ghost members in O(expired) at the start of each viewport query, keeping geo membership consistent with pixel TTL (the lazy `cleanupGeoIndex` stays only as a backstop for legacy members). GET `/pixels` responses are served from a short-TTL (3s) in-process cache keyed by bounds+space, invalidated by a per-space version counter bumped on every mutation broadcast. Rate limit checks use `checkWriteRateLimitsBatch` (pipelined INCR+PEXPIRE+ZREMRANGEBYSCORE+ZCOUNT×2).
 
 **Real-time**: Viewport-scoped WebSocket broadcasts. Clients subscribe with their current viewport bounds; server only forwards pixel updates to clients whose viewport contains the painted tile. Client sends heartbeat pings every 30s, tracks `_lastPongTime` to detect zombie connections. On visibility resume, if last pong is >65s stale, sends a probe ping with 3s timeout — no pong = zombie detected, forces reconnect. WS connections validated by Origin header (allowlist: `pixhood.art`, `*.pixhood.art`, `localhost`, `127.0.0.1`). Max WS message payload 10KB. Connections without a valid Origin header are rejected with 403 at handshake.
 
@@ -174,9 +174,11 @@ Isolated painting environments with separate pixel data. Used for kids' safety, 
 | `pixel:<tileKey>` | String | 24h | Parent pixel JSON (global) |
 | `subpixels:<tileKey>` | Hash | 24h | Child pixels: field=`subX_subY`, value=JSON (global) |
 | `pixels:geo` | Sorted Set | — | GEOADD/GEOSEARCH for viewport queries (global) |
+| `pixels:geoexp` | Sorted Set | — | Geo-member expiry index: score=expiry ms, member=tileKey. Swept so geo membership tracks pixel TTL (no ghosts). Protected pixels removed (no entry) (global) |
 | `space:<slug>:pixel:<tileKey>` | String | 24h | Parent pixel JSON (space-scoped) |
 | `space:<slug>:subpixels:<tileKey>` | Hash | 24h | Child pixels (space-scoped) |
 | `space:<slug>:pixels:geo` | Sorted Set | — | Viewport geo index (space-scoped) |
+| `space:<slug>:pixels:geoexp` | Sorted Set | — | Geo-member expiry index (space-scoped) |
 | `protected_regions` | List | — | JSON region records `{id, n, s, e, w}` (global). Per-space: `space:<slug>:protected_regions`. API returns computed polygon outlines `{id, outline, tileKeys}` — see `.claude/rules/admin-features.md` |
 | `protected_tiles` | Set | — | Materialized tile keys from all regions for fast SISMEMBER (global). Per-space: `space:<slug>:protected_tiles` |
 | `paintlog:<sessionId>` | Sorted Set | 24h | Paint audit log: score=timestamp, value=JSON with `type` (`parent`/`child`/`erase`), `space` field + previous state for revert |
@@ -187,7 +189,7 @@ Isolated painting environments with separate pixel data. Used for kids' safety, 
 | `blocked:<sessionId>` | String | 1h | Blocked session (auto-revert triggered) |
 | `admin_attempts:<ip>` | String | 15min | Failed admin auth attempt counter |
 
-Stale geo entries (pixel key expired) cleaned lazily on each viewport query.
+Geo membership is kept consistent with pixel TTL via the `pixels:geoexp` expiry index: `savePixel`/`saveChildPixel` record each member's expiry timestamp, write/delete/erase/revert/undo/protect/extend paths update it, and `sweepExpiredGeo` (run at the start of every viewport query) removes members whose expiry has passed from both `pixels:geo` and `pixels:geoexp`. This stops "ghost" members (geo entries pointing at expired pixels) from accumulating and makes an all-expired viewport load O(1) instead of O(members). The older lazy `cleanupGeoIndex` (zRem of members whose `mGet` missed) remains only as a backstop for legacy members predating the expiry index.
 
 Reading subpixels (`getSubpixels`) resets the subpixels hash TTL — but does NOT reset the parent key TTL. Writing a parent or child pixel resets both parent and subpixels TTL to 24h. Protected pixels have no TTL (PERSIST). Extended-TTL pixels have 30-day TTL on both parent and subpixels. `getSubpixelsMulti` uses a two-pipeline approach: HGETALL + TTL check per parent, then conditional EXPIRE per subpixels hash based on parent TTL status (-1 = protected → PERSIST, >24h = extended → use parent's remaining TTL, ≤24h = default).
 

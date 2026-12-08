@@ -64,6 +64,23 @@ const sessionStates = new Map()
 const sessionRefCounts = new Map()
 const revertingSessions = new Set()
 
+// In-process short-TTL cache for GET /pixels viewport responses. Absorbs
+// repeated/crawler loads of the same area so they don't re-hit Redis. Kept
+// correct against live paints via a per-space version counter (bumped on every
+// mutation broadcast) plus a few-seconds TTL as a backstop.
+const VIEWPORT_CACHE_TTL_MS = 3000
+const VIEWPORT_CACHE_MAX = 500
+const viewportCache = new Map() // cacheKey -> { body, version, expiresAt }
+const spaceVersions = new Map() // space -> version number
+
+function spaceVersion (space) {
+  return spaceVersions.get(space || '') || 0
+}
+
+function bumpSpaceVersion (space) {
+  spaceVersions.set(space || '', spaceVersion(space) + 1)
+}
+
 function setCORS (res) {
   res.setHeader('Access-Control-Allow-Origin', CORS_ORIGIN)
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
@@ -694,21 +711,54 @@ async function handleRequest (req, res) {
         }
 
         const space = parseSpaceParam(url)
+
+        const cacheKey = `${space || ''}|${url.searchParams.get('n')}|${url.searchParams.get('s')}|${url.searchParams.get('e')}|${url.searchParams.get('w')}`
+        const nowMs = Date.now()
+        const cached = viewportCache.get(cacheKey)
+        if (cached && cached.expiresAt > nowMs && cached.version === spaceVersion(space)) {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'X-Cache': 'HIT' })
+          res.end(cached.body)
+          return
+        }
+        const cacheVersion = spaceVersion(space)
+
         const { pixels, staleKeys } = await redis.getPixelsInViewport(n, s, e, w, space)
 
         if (staleKeys.length > 0) {
           redis.cleanupGeoIndex(staleKeys, space).catch(err => console.error('Geo cleanup error:', err))
         }
 
-        const childrenArrays = await redis.getSubpixelsMulti(pixels.map(p => p.id), space)
-        const result = pixels.map((pixel, i) => ({
-          ...pixel,
-          hasChildren: childrenArrays[i].length > 0,
-          children: childrenArrays[i].length > 0 ? childrenArrays[i] : undefined
-        }))
+        // Only fetch subpixels for pixels that actually have children. Legacy
+        // records lacking the flag (hasChildren === undefined) are still fetched
+        // so nothing is missed.
+        const fetchIds = []
+        const fetchPixelIndex = []
+        pixels.forEach((pixel, i) => {
+          if (pixel.hasChildren === false) return
+          fetchIds.push(pixel.id)
+          fetchPixelIndex.push(i)
+        })
+        const fetched = await redis.getSubpixelsMulti(fetchIds, space)
+        const childrenByIndex = new Array(pixels.length).fill(null)
+        fetchPixelIndex.forEach((pi, j) => { childrenByIndex[pi] = fetched[j] })
 
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(result))
+        const result = pixels.map((pixel, i) => {
+          const children = childrenByIndex[i] || []
+          return {
+            ...pixel,
+            hasChildren: children.length > 0,
+            children: children.length > 0 ? children : undefined
+          }
+        })
+
+        const body = JSON.stringify(result)
+        if (viewportCache.size >= VIEWPORT_CACHE_MAX) {
+          viewportCache.delete(viewportCache.keys().next().value)
+        }
+        viewportCache.set(cacheKey, { body, version: cacheVersion, expiresAt: Date.now() + VIEWPORT_CACHE_TTL_MS })
+
+        res.writeHead(200, { 'Content-Type': 'application/json', 'X-Cache': 'MISS' })
+        res.end(body)
       } catch (err) {
         console.error('GET /pixels error:', err)
         sendError(res, 500, 'Internal server error')
@@ -1036,6 +1086,7 @@ async function handleRequest (req, res) {
         const { pixels } = await redis.getPixelsInViewport(n, s, e, w, space)
         const tileKeys = pixels.map(p => p.id)
         const extended = await redis.extendTtlPixels(tileKeys, space)
+        bumpSpaceVersion(space)
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, extended }))
@@ -1115,6 +1166,8 @@ function inBounds (lat, lng, b) {
 }
 
 function broadcastToViewport (lat, lng, data, space, excludeClient) {
+  // Any viewport mutation invalidates cached responses for that space.
+  bumpSpaceVersion(space)
   const msg = JSON.stringify(data)
   for (const client of wss.clients) {
     if (client !== excludeClient &&
@@ -1128,6 +1181,7 @@ function broadcastToViewport (lat, lng, data, space, excludeClient) {
 }
 
 function broadcastToSpace (space, data) {
+  bumpSpaceVersion(space)
   const msg = JSON.stringify(data)
   for (const client of wss.clients) {
     if (client.readyState === CONSTANTS.WS_OPEN && client.space === space) {

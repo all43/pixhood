@@ -24,6 +24,7 @@ async function connect () {
 const TTL = 86400
 const TTL_EXTENDED = 30 * 24 * 3600
 const GEO_KEY_GLOBAL = 'pixels:geo'
+const GEO_EXP_KEY_GLOBAL = 'pixels:geoexp'
 const PAINT_LOG_TTL = 86400
 const FLAGGED_KEY = 'flagged_sessions'
 const PROTECTED_TILES_KEY_GLOBAL = 'protected_tiles'
@@ -54,6 +55,21 @@ function subpixelsKey (id, space) {
 
 function geoKey (space) {
   return space ? `space:${space}:pixels:geo` : GEO_KEY_GLOBAL
+}
+
+// Companion sorted set tracking the expiry timestamp (ms) of each geo member,
+// so expired "ghost" members can be swept in O(expired) instead of being
+// repeatedly re-discovered via geoSearch + mGet on every viewport load.
+function geoExpKey (space) {
+  return space ? `space:${space}:pixels:geoexp` : GEO_EXP_KEY_GLOBAL
+}
+
+// Expiry timestamp (ms since epoch) a geo member should carry given a pixel's
+// TTL state. Protected pixels never expire and are tracked separately (removed
+// from geoexp), so this is only meaningful for normal/extended pixels.
+function geoExpAt (pixel) {
+  const ttl = pixel && pixel.ttlExtended ? TTL_EXTENDED : TTL
+  return Date.now() + ttl * 1000
 }
 
 function protectedTilesKey (space) {
@@ -198,21 +214,41 @@ function computeRegionOutlines (tileKeySet) {
 async function savePixel (pixel, space) {
   const key = pixelKey(pixel.id, space)
   const gKey = geoKey(space)
+  const geKey = geoExpKey(space)
+  // Persist an explicit boolean so the read path can skip the subpixel fetch
+  // for childless pixels. Default false (parent paints erase children first).
+  const record = { ...pixel, hasChildren: !!pixel.hasChildren }
   const multi = client.multi()
-  if (pixel.protected) {
-    multi.set(key, JSON.stringify(pixel))
+  multi.geoAdd(gKey, { longitude: record.lng, latitude: record.lat, member: record.id })
+  if (record.protected) {
+    multi.set(key, JSON.stringify(record))
     multi.persist(key)
-  } else if (pixel.ttlExtended) {
-    multi.set(key, JSON.stringify(pixel), { EX: TTL_EXTENDED })
+    multi.zRem(geKey, record.id)
   } else {
-    multi.set(key, JSON.stringify(pixel), { EX: TTL })
+    const ttl = record.ttlExtended ? TTL_EXTENDED : TTL
+    multi.set(key, JSON.stringify(record), { EX: ttl })
+    multi.zAdd(geKey, { score: geoExpAt(record), value: record.id })
   }
-  multi.geoAdd(gKey, { longitude: pixel.lng, latitude: pixel.lat, member: pixel.id })
   await multi.exec()
 }
 
 async function deleteSubpixels (parentId, space) {
   await client.del(subpixelsKey(parentId, space))
+}
+
+// Align a parent pixel's stored hasChildren flag with the actual subpixels hash
+// (used after child-level reverts/undos that may have added or removed the last
+// child). Keeps the read-path optimization correct without ever reporting
+// children that don't exist. Preserves the parent's existing TTL.
+async function reconcileHasChildren (parentId, space) {
+  const raw = await client.get(pixelKey(parentId, space))
+  if (!raw) return
+  const parent = safeParse(raw)
+  if (!parent) return
+  const nowHas = (await client.hLen(subpixelsKey(parentId, space))) > 0
+  if (!!parent.hasChildren === nowHas) return
+  parent.hasChildren = nowHas
+  await client.set(pixelKey(parentId, space), JSON.stringify(parent), { KEEPTTL: true })
 }
 
 async function saveChildPixel (parentId, childKey, childPixel, space) {
@@ -232,12 +268,21 @@ async function saveChildPixel (parentId, childKey, childPixel, space) {
   } else {
     multi.expire(subKey, TTL)
   }
-  if (isProtected) {
-    multi.persist(pKey)
-  } else if (parentData && parentData.ttlExtended) {
-    multi.expire(pKey, TTL_EXTENDED)
-  } else {
-    multi.expire(pKey, TTL)
+  // Mark the parent as having children and reset its TTL (and geo-expiry) in the
+  // same write, so the read path knows to fetch subpixels for this tile.
+  if (parentData) {
+    if (!parentData.hasChildren) parentData.hasChildren = true
+    const pVal = JSON.stringify(parentData)
+    const geKey = geoExpKey(space)
+    if (isProtected) {
+      multi.set(pKey, pVal)
+      multi.persist(pKey)
+      multi.zRem(geKey, parentId)
+    } else {
+      const ttl = parentData.ttlExtended ? TTL_EXTENDED : TTL
+      multi.set(pKey, pVal, { EX: ttl })
+      multi.zAdd(geKey, { score: Date.now() + ttl * 1000, value: parentId })
+    }
   }
   await multi.exec()
 
@@ -249,7 +294,23 @@ async function saveChildPixel (parentId, childKey, childPixel, space) {
   return { parent, children }
 }
 
+// Remove geo members whose pixel key has already expired, driven by the
+// geoexp companion set. Bounded by the number of members that expired since the
+// last sweep (O(expired)), not the total index size, so an all-expired viewport
+// no longer costs ~2 commands per ghost on every load.
+async function sweepExpiredGeo (space) {
+  const geKey = geoExpKey(space)
+  const expired = await client.zRangeByScore(geKey, '-inf', Date.now())
+  if (!expired || expired.length === 0) return 0
+  const multi = client.multi()
+  multi.zRem(geoKey(space), expired)
+  multi.zRem(geKey, expired)
+  await multi.exec()
+  return expired.length
+}
+
 async function getPixelsInViewport (n, s, e, w, space) {
+  await sweepExpiredGeo(space)
   const gKey = geoKey(space)
   const centerLng = (w + e) / 2
   const centerLat = (n + s) / 2
@@ -333,7 +394,10 @@ async function getSubpixelsMulti (parentIds, space) {
 
 async function cleanupGeoIndex (staleKeys, space) {
   if (staleKeys.length === 0) return
-  await client.zRem(geoKey(space), staleKeys)
+  const multi = client.multi()
+  multi.zRem(geoKey(space), staleKeys)
+  multi.zRem(geoExpKey(space), staleKeys)
+  await multi.exec()
 }
 
 async function getPixelRaw (id, space) {
@@ -472,11 +536,13 @@ async function revertSession (sessionId) {
             lng: firstParent.previousLng,
             color: firstParent.previousColor,
             paintedAt: new Date().toISOString(),
-            sessionId: firstParent.previousSessionId || 'revert'
+            sessionId: firstParent.previousSessionId || 'revert',
+            hasChildren: !!(firstParent.previousChildren && firstParent.previousChildren.length)
           }
           const multi = client.multi()
           multi.set(pixelKey(tileKey, space), JSON.stringify(pixelData), { EX: TTL })
           multi.geoAdd(geoKey(space), { longitude: pixelData.lng, latitude: pixelData.lat, member: tileKey })
+          multi.zAdd(geoExpKey(space), { score: Date.now() + TTL * 1000, value: tileKey })
           await multi.exec()
 
           if (firstParent.previousChildren && firstParent.previousChildren.length > 0) {
@@ -497,6 +563,7 @@ async function revertSession (sessionId) {
           await client.del(pixelKey(tileKey, space))
           await client.del(subpixelsKey(tileKey, space))
           await client.zRem(geoKey(space), tileKey)
+          await client.zRem(geoExpKey(space), tileKey)
           tileResults.push({ tileKey, space, lat, lng, action: 'deleted' })
         }
       } else {
@@ -516,6 +583,7 @@ async function revertSession (sessionId) {
           }
         }
         await client.expire(subpixelsKey(tileKey, space), TTL)
+        await reconcileHasChildren(tileKey, space)
         const rawParent = await client.get(pixelKey(tileKey, space))
         const parentData = rawParent ? safeParse(rawParent) : null
         tileResults.push({ tileKey, space, lat: entries[0].lat, lng: entries[0].lng, action: 'child_reverted', parentData })
@@ -576,11 +644,13 @@ async function undoLastPaints (sessionId, count) {
             lng: firstParent.previousLng,
             color: firstParent.previousColor,
             paintedAt: new Date().toISOString(),
-            sessionId: firstParent.previousSessionId || 'revert'
+            sessionId: firstParent.previousSessionId || 'revert',
+            hasChildren: !!(firstParent.previousChildren && firstParent.previousChildren.length)
           }
           const multi = client.multi()
           multi.set(pixelKey(tileKey, space), JSON.stringify(pixelData), { EX: TTL })
           multi.geoAdd(geoKey(space), { longitude: pixelData.lng, latitude: pixelData.lat, member: tileKey })
+          multi.zAdd(geoExpKey(space), { score: Date.now() + TTL * 1000, value: tileKey })
           await multi.exec()
 
           if (firstParent.previousChildren && firstParent.previousChildren.length > 0) {
@@ -601,6 +671,7 @@ async function undoLastPaints (sessionId, count) {
           await client.del(pixelKey(tileKey, space))
           await client.del(subpixelsKey(tileKey, space))
           await client.zRem(geoKey(space), tileKey)
+          await client.zRem(geoExpKey(space), tileKey)
           tileResults.push({ tileKey, space, lat, lng, action: 'deleted' })
         }
       } else {
@@ -620,6 +691,7 @@ async function undoLastPaints (sessionId, count) {
           }
         }
         await client.expire(subpixelsKey(tileKey, space), TTL)
+        await reconcileHasChildren(tileKey, space)
         const rawParent = await client.get(pixelKey(tileKey, space))
         const parentData = rawParent ? safeParse(rawParent) : null
         tileResults.push({ tileKey, space, lat: tileEntries[0].lat, lng: tileEntries[0].lng, action: 'child_reverted', parentData })
@@ -642,7 +714,10 @@ async function undoLastPaints (sessionId, count) {
 async function erasePixel (tileKey, space) {
   await client.del(pixelKey(tileKey, space))
   await client.del(subpixelsKey(tileKey, space))
-  await client.zRem(geoKey(space), tileKey)
+  const multi = client.multi()
+  multi.zRem(geoKey(space), tileKey)
+  multi.zRem(geoExpKey(space), tileKey)
+  await multi.exec()
 }
 
 async function blockSession (sessionId) {
@@ -732,6 +807,7 @@ async function deletePixelsInRegion (n, s, e, w, space) {
     await client.del(pixelKey(pixel.id, space))
     await client.del(subpixelsKey(pixel.id, space))
     await client.zRem(geoKey(space), pixel.id)
+    await client.zRem(geoExpKey(space), pixel.id)
     deleted.push(pixel)
   }
 
@@ -815,6 +891,7 @@ async function protectRegion (n, s, e, w, space) {
     const multi = client.multi()
     multi.set(pixelKey(pixel.id, space), JSON.stringify(p))
     multi.persist(pixelKey(pixel.id, space))
+    multi.zRem(geoExpKey(space), pixel.id)
     await multi.exec()
 
     const subKey = subpixelsKey(pixel.id, space)
@@ -868,6 +945,7 @@ async function unprotectRegion (regionId, space) {
       delete pixel.protected
       const multi = client.multi()
       multi.set(pixelKey(tk, space), JSON.stringify(pixel), { EX: TTL })
+      multi.zAdd(geoExpKey(space), { score: Date.now() + TTL * 1000, value: tk })
       await multi.exec()
 
       const subKey = subpixelsKey(tk, space)
@@ -923,6 +1001,7 @@ async function extendTtlPixels (tileKeys, space) {
 
     const multi = client.multi()
     multi.set(pixelKey(tileKey, space), JSON.stringify(pixel), { EX: TTL_EXTENDED })
+    multi.zAdd(geoExpKey(space), { score: Date.now() + TTL_EXTENDED * 1000, value: tileKey })
     await multi.exec()
 
     const subKey = subpixelsKey(tileKey, space)
@@ -960,6 +1039,8 @@ module.exports = {
   getSubpixels,
   getSubpixelsMulti,
   cleanupGeoIndex,
+  sweepExpiredGeo,
+  reconcileHasChildren,
   getPixelRaw,
   getSubpixelsAll,
   getChildRaw,
@@ -995,6 +1076,7 @@ module.exports = {
   pixelKey,
   subpixelsKey,
   geoKey,
+  geoExpKey,
   protectedTilesKey,
   protectedRegionsKey,
   ADMIN_REQUEST_MAX,

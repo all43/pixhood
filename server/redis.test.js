@@ -16,6 +16,163 @@ beforeEach(() => {
   redis._setClientForTesting(mockClient)
 })
 
+// -------------------------------------------------------------------------
+// In-memory fake Redis covering the command surface used by the read path.
+// -------------------------------------------------------------------------
+class FakeMulti {
+  constructor (client) { this.client = client; this.ops = [] }
+  _q (fn) { this.ops.push(fn); return this }
+  geoAdd (...a) { return this._q(() => this.client.geoAdd(...a)) }
+  set (...a) { return this._q(() => this.client.set(...a)) }
+  persist (...a) { return this._q(() => this.client.persist(...a)) }
+  zAdd (...a) { return this._q(() => this.client.zAdd(...a)) }
+  zRem (...a) { return this._q(() => this.client.zRem(...a)) }
+  hSet (...a) { return this._q(() => this.client.hSet(...a)) }
+  hGetAll (...a) { return this._q(() => this.client.hGetAll(...a)) }
+  ttl (...a) { return this._q(() => this.client.ttl(...a)) }
+  expire (...a) { return this._q(() => this.client.expire(...a)) }
+  del (...a) { return this._q(() => this.client.del(...a)) }
+  async exec () { const out = []; for (const op of this.ops) out.push(await op()); return out }
+}
+
+class FakeRedis {
+  constructor () {
+    this.strings = new Map() // key -> { value, expireAt|null }
+    this.hashes = new Map() // key -> Map(field -> value), plus expiry in hashExp
+    this.hashExp = new Map() // key -> expireAt|null
+    this.zsets = new Map() // key -> Map(member -> score)
+    this.mGetCalls = []
+  }
+  multi () { return new FakeMulti(this) }
+  _alive (key) {
+    const e = this.strings.get(key)
+    if (!e) return false
+    if (e.expireAt != null && e.expireAt <= Date.now()) { this.strings.delete(key); return false }
+    return true
+  }
+  async get (key) { return this._alive(key) ? this.strings.get(key).value : null }
+  async set (key, value, opts = {}) {
+    let expireAt = null
+    if (opts.EX != null) expireAt = Date.now() + opts.EX * 1000
+    else if (opts.KEEPTTL) expireAt = this.strings.get(key)?.expireAt ?? null
+    this.strings.set(key, { value, expireAt })
+    return 'OK'
+  }
+  async persist (key) { const e = this.strings.get(key); if (e) e.expireAt = null; if (this.hashExp.has(key)) this.hashExp.set(key, null); return 1 }
+  async del (key) { this.strings.delete(key); this.hashes.delete(key); this.hashExp.delete(key); return 1 }
+  async exists (key) { return this._alive(key) || this.hashes.has(key) ? 1 : 0 }
+  async mGet (keys) { this.mGetCalls.push(keys); return keys.map(k => (this._alive(k) ? this.strings.get(k).value : null)) }
+  async geoAdd (key, { member }) { if (!this.zsets.has(key)) this.zsets.set(key, new Map()); this.zsets.get(key).set(member, 0); return 1 }
+  async geoSearch (key) { const z = this.zsets.get(key); return z ? [...z.keys()] : [] }
+  async zAdd (key, { score, value }) { if (!this.zsets.has(key)) this.zsets.set(key, new Map()); this.zsets.get(key).set(value, score); return 1 }
+  async zRem (key, members) { const z = this.zsets.get(key); if (!z) return 0; const arr = Array.isArray(members) ? members : [members]; let n = 0; for (const m of arr) { if (z.delete(m)) n++ } return n }
+  async zRangeByScore (key, min, max) {
+    const z = this.zsets.get(key); if (!z) return []
+    const lo = min === '-inf' ? -Infinity : Number(min)
+    const hi = max === '+inf' ? Infinity : Number(max)
+    return [...z.entries()].filter(([, s]) => s >= lo && s <= hi).sort((a, b) => a[1] - b[1]).map(([m]) => m)
+  }
+  async hSet (key, field, value) { if (!this.hashes.has(key)) this.hashes.set(key, new Map()); this.hashes.get(key).set(field, value); return 1 }
+  async hGetAll (key) { const h = this.hashes.get(key); const out = {}; if (h) for (const [f, v] of h) out[f] = v; return out }
+  async hLen (key) { const h = this.hashes.get(key); return h ? h.size : 0 }
+  async expire (key, ttl) { if (this.strings.has(key)) this.strings.get(key).expireAt = Date.now() + ttl * 1000; if (this.hashes.has(key)) this.hashExp.set(key, Date.now() + ttl * 1000); return 1 }
+  async ttl (key) { if (!this._alive(key)) return -2; const e = this.strings.get(key); return e.expireAt == null ? -1 : Math.ceil((e.expireAt - Date.now()) / 1000) }
+}
+
+describe('geo/pixel TTL consistency (ghost sweep)', () => {
+  let fake
+  beforeEach(() => { fake = new FakeRedis(); redis._setClientForTesting(fake) })
+
+  const px = { id: '1_1', lat: 52.52, lng: 13.405, color: '#ff0000', paintedAt: 't', sessionId: 'sess_x' }
+  const bounds = [52.53, 52.51, 13.42, 13.40]
+
+  it('savePixel adds the member to both the geo index and the geoexp expiry set', async () => {
+    await redis.savePixel(px, null)
+    expect([...fake.zsets.get('pixels:geo').keys()]).toEqual(['1_1'])
+    expect(fake.zsets.get('pixels:geoexp').has('1_1')).toBe(true)
+    // geoexp score should be ~24h in the future
+    const score = fake.zsets.get('pixels:geoexp').get('1_1')
+    expect(score).toBeGreaterThan(Date.now())
+  })
+
+  it('a live pixel survives the sweep and is returned', async () => {
+    await redis.savePixel(px, null)
+    const { pixels, staleKeys } = await redis.getPixelsInViewport(...bounds, null)
+    expect(pixels).toHaveLength(1)
+    expect(pixels[0].id).toBe('1_1')
+    expect(staleKeys).toHaveLength(0)
+    expect(fake.zsets.get('pixels:geo').has('1_1')).toBe(true)
+  })
+
+  it('getPixelsInViewport sweeps expired ghosts without mGet-ing them', async () => {
+    await redis.savePixel(px, null)
+    // Simulate 24h passing: the pixel string key expired and the geoexp score is now in the past.
+    fake.strings.delete('pixel:1_1')
+    fake.zsets.get('pixels:geoexp').set('1_1', Date.now() - 1000)
+
+    const { pixels } = await redis.getPixelsInViewport(...bounds, null)
+
+    expect(pixels).toHaveLength(0)
+    // Ghost removed from both indexes — no accumulation.
+    expect(fake.zsets.get('pixels:geo').size).toBe(0)
+    expect(fake.zsets.get('pixels:geoexp').size).toBe(0)
+    // The ghost was never fetched via mGet (geoSearch returned empty after the sweep).
+    expect(fake.mGetCalls.flat()).not.toContain('pixel:1_1')
+  })
+
+  it('erasePixel leaves no ghost behind (removes from geo and geoexp)', async () => {
+    await redis.savePixel(px, null)
+    await redis.erasePixel('1_1', null)
+    expect(fake.zsets.get('pixels:geo').size).toBe(0)
+    expect(fake.zsets.get('pixels:geoexp').size).toBe(0)
+  })
+
+  it('protected pixels are not tracked in geoexp (never swept)', async () => {
+    await redis.savePixel({ ...px, protected: true }, null)
+    expect(fake.zsets.get('pixels:geo').has('1_1')).toBe(true)
+    expect(fake.zsets.get('pixels:geoexp')?.has('1_1') || false).toBe(false)
+  })
+})
+
+describe('hasChildren flag', () => {
+  let fake
+  beforeEach(() => { fake = new FakeRedis(); redis._setClientForTesting(fake) })
+
+  it('savePixel stores hasChildren:false by default', async () => {
+    await redis.savePixel({ id: '2_2', lat: 52.5, lng: 13.4, color: '#fff' }, null)
+    const stored = JSON.parse(fake.strings.get('pixel:2_2').value)
+    expect(stored.hasChildren).toBe(false)
+  })
+
+  it('savePixel preserves hasChildren:true when provided', async () => {
+    await redis.savePixel({ id: '2_2', lat: 52.5, lng: 13.4, color: '#fff', hasChildren: true }, null)
+    const stored = JSON.parse(fake.strings.get('pixel:2_2').value)
+    expect(stored.hasChildren).toBe(true)
+  })
+
+  it('saveChildPixel marks the parent hasChildren:true', async () => {
+    await redis.savePixel({ id: '3_3', lat: 52.5, lng: 13.4, color: '#fff' }, null)
+    await redis.saveChildPixel('3_3', '0_0', { id: '0_0', parentId: '3_3', subX: 0, subY: 0, lat: 52.5, lng: 13.4, color: '#0f0' }, null)
+    const stored = JSON.parse(fake.strings.get('pixel:3_3').value)
+    expect(stored.hasChildren).toBe(true)
+  })
+
+  it('reconcileHasChildren clears the flag when the subpixels hash is empty', async () => {
+    await redis.savePixel({ id: '4_4', lat: 52.5, lng: 13.4, color: '#fff', hasChildren: true }, null)
+    await redis.reconcileHasChildren('4_4', null)
+    const stored = JSON.parse(fake.strings.get('pixel:4_4').value)
+    expect(stored.hasChildren).toBe(false)
+  })
+
+  it('reconcileHasChildren sets the flag when children exist', async () => {
+    await redis.savePixel({ id: '5_5', lat: 52.5, lng: 13.4, color: '#fff' }, null)
+    await fake.hSet('subpixels:5_5', '0_0', JSON.stringify({ color: '#0f0' }))
+    await redis.reconcileHasChildren('5_5', null)
+    const stored = JSON.parse(fake.strings.get('pixel:5_5').value)
+    expect(stored.hasChildren).toBe(true)
+  })
+})
+
 describe('redis.js - session blocking and TTL', () => {
   it('blockSession sets blocked key with 300s (5 minutes) TTL', async () => {
     await redis.blockSession('sess_abc123')
