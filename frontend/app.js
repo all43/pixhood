@@ -1164,28 +1164,36 @@ async function proceedToMap(geoResult, pixelsPromise) {
   showSpinnerScreen('Loading pixels\u2026');
   scheduleSlowHint();
 
+  // Start the WS in parallel with the pixel fetch so it is already open when
+  // the map becomes interactive (avoids "Not connected" on an early tap).
+  setViewportReadyCallback(() => getViewportBounds());
+
+  const wsReady = Promise.race([
+    new Promise(resolve => {
+      connectWebSocket(onWSPixel, onWSChild, onWSDelete, onPaintError, onWSBlocked, (status) => {
+        if (status === 'disconnected') {
+          showToast('Connection lost — reconnecting\u2026');
+        } else if (status === 'connected') {
+          if (!_hasConnectedOnce) {
+            _hasConnectedOnce = true;
+            resolve();
+          } else if (map) {
+            refreshViewport(true);
+          }
+        }
+      }, onRegionsChanged);
+    }),
+    new Promise(resolve => setTimeout(resolve, 10000)) // don't hang if WS never connects
+  ]).catch(() => {});
+
   try {
-    const pixels = await pixelsPromise;
+    const [pixels] = await Promise.all([pixelsPromise, wsReady]);
     await renderPixels(pixels);
     updateBoundaryVisualization();
   } catch (err) {
     console.error('Failed to load pixels:', err);
     showToast('Could not load pixels — check server');
   }
-
-  setViewportReadyCallback(() => getViewportBounds());
-
-  connectWebSocket(onWSPixel, onWSChild, onWSDelete, onPaintError, onWSBlocked, (status) => {
-    if (status === 'disconnected') {
-      showToast('Connection lost — reconnecting\u2026');
-    } else if (status === 'connected') {
-      if (!_hasConnectedOnce) {
-        _hasConnectedOnce = true;
-      } else {
-        refreshViewport(true);
-      }
-    }
-  }, onRegionsChanged);
 
   const vb = getViewportBounds();
   sendViewport(vb);
