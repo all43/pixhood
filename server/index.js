@@ -3,6 +3,7 @@ const crypto = require('crypto')
 const { timingSafeEqual } = crypto
 const { WebSocketServer } = require('ws')
 const redis = require('./redis')
+const { createViewportCache } = require('./viewport-cache')
 const safeParse = redis.safeParse
 const WS_TYPES = require('./shared/ws-types')
 const { SLUG_CHARS, SLUG_LENGTH } = require('./shared/space')
@@ -64,21 +65,10 @@ const sessionStates = new Map()
 const sessionRefCounts = new Map()
 const revertingSessions = new Set()
 
-// In-process short-TTL cache for GET /pixels viewport responses. Absorbs
-// repeated/crawler loads of the same area so they don't re-hit Redis. Kept
-// correct against live paints via a per-space version counter (bumped on every
-// mutation broadcast) plus a few-seconds TTL as a backstop.
-const VIEWPORT_CACHE_TTL_MS = 3000
-const VIEWPORT_CACHE_MAX = 500
-const viewportCache = new Map() // cacheKey -> { body, version, expiresAt }
-const spaceVersions = new Map() // space -> version number
-
-function spaceVersion (space) {
-  return spaceVersions.get(space || '') || 0
-}
+const viewportCache = createViewportCache()
 
 function bumpSpaceVersion (space) {
-  spaceVersions.set(space || '', spaceVersion(space) + 1)
+  viewportCache.bump(space)
 }
 
 function setCORS (res) {
@@ -712,15 +702,13 @@ async function handleRequest (req, res) {
 
         const space = parseSpaceParam(url)
 
-        const cacheKey = `${space || ''}|${url.searchParams.get('n')}|${url.searchParams.get('s')}|${url.searchParams.get('e')}|${url.searchParams.get('w')}`
-        const nowMs = Date.now()
-        const cached = viewportCache.get(cacheKey)
-        if (cached && cached.expiresAt > nowMs && cached.version === spaceVersion(space)) {
+        const cachedBody = viewportCache.get(space, n, s, e, w)
+        if (cachedBody !== null) {
           res.writeHead(200, { 'Content-Type': 'application/json', 'X-Cache': 'HIT' })
-          res.end(cached.body)
+          res.end(cachedBody)
           return
         }
-        const cacheVersion = spaceVersion(space)
+        const cacheVersion = viewportCache.version(space)
 
         const { pixels, staleKeys } = await redis.getPixelsInViewport(n, s, e, w, space)
 
@@ -752,10 +740,7 @@ async function handleRequest (req, res) {
         })
 
         const body = JSON.stringify(result)
-        if (viewportCache.size >= VIEWPORT_CACHE_MAX) {
-          viewportCache.delete(viewportCache.keys().next().value)
-        }
-        viewportCache.set(cacheKey, { body, version: cacheVersion, expiresAt: Date.now() + VIEWPORT_CACHE_TTL_MS })
+        viewportCache.set(space, n, s, e, w, body, cacheVersion)
 
         res.writeHead(200, { 'Content-Type': 'application/json', 'X-Cache': 'MISS' })
         res.end(body)

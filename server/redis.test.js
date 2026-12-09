@@ -42,6 +42,7 @@ class FakeRedis {
     this.hashExp = new Map() // key -> expireAt|null
     this.zsets = new Map() // key -> Map(member -> score)
     this.mGetCalls = []
+    this.evalCalls = []
   }
   multi () { return new FakeMulti(this) }
   _alive (key) {
@@ -66,11 +67,24 @@ class FakeRedis {
   async geoSearch (key) { const z = this.zsets.get(key); return z ? [...z.keys()] : [] }
   async zAdd (key, { score, value }) { if (!this.zsets.has(key)) this.zsets.set(key, new Map()); this.zsets.get(key).set(value, score); return 1 }
   async zRem (key, members) { const z = this.zsets.get(key); if (!z) return 0; const arr = Array.isArray(members) ? members : [members]; let n = 0; for (const m of arr) { if (z.delete(m)) n++ } return n }
-  async zRangeByScore (key, min, max) {
+  async zRangeByScore (key, min, max, opts) {
     const z = this.zsets.get(key); if (!z) return []
     const lo = min === '-inf' ? -Infinity : Number(min)
     const hi = max === '+inf' ? Infinity : Number(max)
-    return [...z.entries()].filter(([, s]) => s >= lo && s <= hi).sort((a, b) => a[1] - b[1]).map(([m]) => m)
+    let out = [...z.entries()].filter(([, s]) => s >= lo && s <= hi).sort((a, b) => a[1] - b[1]).map(([m]) => m)
+    if (opts && opts.LIMIT) out = out.slice(opts.LIMIT.offset || 0, (opts.LIMIT.offset || 0) + opts.LIMIT.count)
+    return out
+  }
+  async eval (script, { keys = [], arguments: args = [] } = {}) {
+    this.evalCalls.push({ script, keys, args })
+    const [gKey, geKey] = keys
+    const cutoff = Number(args[0])
+    const limit = Number(args[1])
+    const expired = await this.zRangeByScore(geKey, '-inf', cutoff, { LIMIT: { offset: 0, count: limit } })
+    if (expired.length === 0) return 0
+    await this.zRem(gKey, expired)
+    await this.zRem(geKey, expired)
+    return expired.length
   }
   async hSet (key, field, value) { if (!this.hashes.has(key)) this.hashes.set(key, new Map()); this.hashes.get(key).set(field, value); return 1 }
   async hGetAll (key) { const h = this.hashes.get(key); const out = {}; if (h) for (const [f, v] of h) out[f] = v; return out }
@@ -106,9 +120,9 @@ describe('geo/pixel TTL consistency (ghost sweep)', () => {
 
   it('getPixelsInViewport sweeps expired ghosts without mGet-ing them', async () => {
     await redis.savePixel(px, null)
-    // Simulate 24h passing: the pixel string key expired and the geoexp score is now in the past.
+    // Simulate 24h+ passing: the pixel string key expired and the geoexp score is past the grace window.
     fake.strings.delete('pixel:1_1')
-    fake.zsets.get('pixels:geoexp').set('1_1', Date.now() - 1000)
+    fake.zsets.get('pixels:geoexp').set('1_1', Date.now() - redis.SWEEP_GRACE_MS - 1000)
 
     const { pixels } = await redis.getPixelsInViewport(...bounds, null)
 
@@ -118,6 +132,72 @@ describe('geo/pixel TTL consistency (ghost sweep)', () => {
     expect(fake.zsets.get('pixels:geoexp').size).toBe(0)
     // The ghost was never fetched via mGet (geoSearch returned empty after the sweep).
     expect(fake.mGetCalls.flat()).not.toContain('pixel:1_1')
+  })
+
+  it('sweepExpiredGeo respects the grace buffer to avoid premature sweeps', async () => {
+    await redis.savePixel(px, null)
+    // Only 1s past nominal expiry (inside SWEEP_GRACE_MS) — should not be swept yet.
+    fake.zsets.get('pixels:geoexp').set('1_1', Date.now() - 1000)
+
+    const removed = await redis.sweepExpiredGeo(null)
+    expect(removed).toBe(0)
+    expect(fake.zsets.get('pixels:geo').has('1_1')).toBe(true)
+    expect(fake.zsets.get('pixels:geoexp').has('1_1')).toBe(true)
+  })
+
+  it('sweepExpiredGeo caps each sweep to the batch limit', async () => {
+    const past = Date.now() - redis.SWEEP_GRACE_MS - 10_000
+    for (let i = 0; i < 5; i++) {
+      const id = `10_${i}`
+      await redis.savePixel({ ...px, id }, null)
+      fake.strings.delete(`pixel:${id}`)
+      fake.zsets.get('pixels:geoexp').set(id, past + i)
+    }
+
+    const first = await redis.sweepExpiredGeo(null, { limit: 2 })
+    expect(first).toBe(2)
+    expect(fake.zsets.get('pixels:geo').size).toBe(3)
+    expect(fake.zsets.get('pixels:geoexp').size).toBe(3)
+
+    const second = await redis.sweepExpiredGeo(null, { limit: 2 })
+    expect(second).toBe(2)
+    expect(fake.zsets.get('pixels:geo').size).toBe(1)
+
+    const third = await redis.sweepExpiredGeo(null, { limit: 2 })
+    expect(third).toBe(1)
+    expect(fake.zsets.get('pixels:geo').size).toBe(0)
+  })
+
+  it('getPixelsInViewport throttles sweeps per space within SWEEP_INTERVAL_MS', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-08T12:00:00Z'))
+      await redis.savePixel(px, null)
+
+      await redis.getPixelsInViewport(...bounds, null)
+      await redis.getPixelsInViewport(...bounds, null)
+      expect(fake.evalCalls).toHaveLength(1)
+
+      // Different space is tracked independently.
+      await redis.getPixelsInViewport(...bounds, 'kids')
+      expect(fake.evalCalls).toHaveLength(2)
+
+      // Advancing past SWEEP_INTERVAL_MS allows the next sweep on global space.
+      vi.advanceTimersByTime(redis.SWEEP_INTERVAL_MS + 1)
+      await redis.getPixelsInViewport(...bounds, null)
+      expect(fake.evalCalls).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('extendTtlPixels pushes geoexp score out to ~30 days', async () => {
+    await redis.savePixel(px, null)
+    const before = fake.zsets.get('pixels:geoexp').get('1_1')
+    const extended = await redis.extendTtlPixels(['1_1'], null)
+    expect(extended).toBe(1)
+    const after = fake.zsets.get('pixels:geoexp').get('1_1')
+    expect(after).toBeGreaterThan(before + 20 * 86400 * 1000)
   })
 
   it('erasePixel leaves no ghost behind (removes from geo and geoexp)', async () => {

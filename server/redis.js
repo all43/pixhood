@@ -294,23 +294,51 @@ async function saveChildPixel (parentId, childKey, childPixel, space) {
   return { parent, children }
 }
 
-// Remove geo members whose pixel key has already expired, driven by the
-// geoexp companion set. Bounded by the number of members that expired since the
-// last sweep (O(expired)), not the total index size, so an all-expired viewport
-// no longer costs ~2 commands per ghost on every load.
-async function sweepExpiredGeo (space) {
-  const geKey = geoExpKey(space)
-  const expired = await client.zRangeByScore(geKey, '-inf', Date.now())
-  if (!expired || expired.length === 0) return 0
-  const multi = client.multi()
-  multi.zRem(geoKey(space), expired)
-  multi.zRem(geKey, expired)
-  await multi.exec()
-  return expired.length
+// Atomic Lua sweep: finds up to ARGV[2] expired members in geoexp (score <= ARGV[1])
+// and removes them from both geo and geoexp in a single round-trip, avoiding a
+// TOCTOU race where a tile repainted between ZRANGEBYSCORE and ZREM would be
+// deleted from the geo index.
+const SWEEP_EXPIRED_GEO_SCRIPT = [
+  "local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))",
+  'if #expired == 0 then return 0 end',
+  "redis.call('ZREM', KEYS[1], unpack(expired))",
+  "redis.call('ZREM', KEYS[2], unpack(expired))",
+  'return #expired'
+].join('\n')
+
+const SWEEP_BATCH_LIMIT = 500
+const SWEEP_GRACE_MS = 5000
+const SWEEP_INTERVAL_MS = 60_000
+const lastSweepBySpace = new Map() // space -> timestamp ms
+
+// Remove up to `limit` geo members whose pixel key has already expired (with a
+// small grace buffer for clock skew), driven by the geoexp companion set.
+async function sweepExpiredGeo (space, { limit = SWEEP_BATCH_LIMIT } = {}) {
+  const cutoff = Date.now() - SWEEP_GRACE_MS
+  const removed = await client.eval(SWEEP_EXPIRED_GEO_SCRIPT, {
+    keys: [geoKey(space), geoExpKey(space)],
+    arguments: [String(cutoff), String(limit)]
+  })
+  return Number(removed) || 0
+}
+
+// Throttle sweeps to at most once per SWEEP_INTERVAL_MS per space so normal
+// cache-miss viewport queries don't pay an extra Redis command. If a sweep hits
+// SWEEP_BATCH_LIMIT, leave the throttle open so a large backlog drains quickly.
+async function maybeSweepExpiredGeo (space) {
+  const key = space || ''
+  const now = Date.now()
+  const last = lastSweepBySpace.get(key) || 0
+  if (now - last < SWEEP_INTERVAL_MS) return 0
+  const removed = await sweepExpiredGeo(space)
+  if (removed < SWEEP_BATCH_LIMIT) {
+    lastSweepBySpace.set(key, now)
+  }
+  return removed
 }
 
 async function getPixelsInViewport (n, s, e, w, space) {
-  await sweepExpiredGeo(space)
+  await maybeSweepExpiredGeo(space)
   const gKey = geoKey(space)
   const centerLng = (w + e) / 2
   const centerLat = (n + s) / 2
@@ -1083,5 +1111,8 @@ module.exports = {
   ADMIN_REQUEST_WINDOW_MS,
   ADMIN_VERIFY_MAX,
   ADMIN_VERIFY_WINDOW_MS,
-  _setClientForTesting: mock => { client = mock }
+  SWEEP_BATCH_LIMIT,
+  SWEEP_GRACE_MS,
+  SWEEP_INTERVAL_MS,
+  _setClientForTesting: mock => { client = mock; lastSweepBySpace.clear() }
 }
