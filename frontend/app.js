@@ -1165,7 +1165,8 @@ async function proceedToMap(geoResult, pixelsPromise) {
   scheduleSlowHint();
 
   // Start the WS in parallel with the pixel fetch so it is already open when
-  // the map becomes interactive (avoids "Not connected" on an early tap).
+  // the map becomes interactive (avoids "Not connected" on an early tap
+  // when the WS is still CONNECTING after a reload).
   setViewportReadyCallback(() => getViewportBounds());
 
   const wsReady = Promise.race([
